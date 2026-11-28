@@ -40,6 +40,9 @@ object WeatherIcons {
         var iconResource = R.drawable.weather_clear
         val isNight = iconCode.lastOrNull() == ICON_NIGHT
 
+        // [frame-patch] Use Google Weather icons with finer day/night and intensity states
+        return googleWeatherIcon(conditionCode, isNight)
+
         // Map the condition code to the appropriate icon
         when {
             // Thunderstorm group (200-299)
@@ -140,5 +143,43 @@ object WeatherIcons {
         }
 
         return iconResource
+    }
+
+    /**
+     * [frame-patch] OpenWeather condition code -> Google Weather icon (set 4, rendered PNGs).
+     * https://openweathermap.org/weather-conditions
+     */
+    private fun googleWeatherIcon(
+        code: Int,
+        night: Boolean,
+    ): Int {
+        fun dn(
+            day: Int,
+            nightIcon: Int,
+        ) = if (night) nightIcon else day
+        return when (code) {
+            210 -> dn(R.drawable.gw_isolated_scattered_thunderstorms_day, R.drawable.gw_isolated_scattered_thunderstorms_night)
+            212, 221 -> R.drawable.gw_strong_thunderstorms
+            in 200..299 -> R.drawable.gw_thunderstorms
+            in 300..399 -> R.drawable.gw_drizzle
+            500 -> dn(R.drawable.gw_scattered_showers_day, R.drawable.gw_scattered_showers_night)
+            501, 520, 521 -> R.drawable.gw_showers_rain
+            511 -> R.drawable.gw_icy
+            in 500..599 -> R.drawable.gw_heavy_rain
+            600, 620 -> dn(R.drawable.gw_scattered_snow_showers_day, R.drawable.gw_scattered_snow_showers_night)
+            601, 621 -> R.drawable.gw_showers_snow
+            602, 622 -> R.drawable.gw_heavy_snow
+            611, 612, 613 -> R.drawable.gw_sleet_hail
+            615, 616 -> R.drawable.gw_mixed_rain_snow
+            in 600..699 -> R.drawable.gw_showers_snow
+            771 -> R.drawable.gw_windy
+            781 -> R.drawable.gw_tornado
+            in 700..799 -> R.drawable.gw_haze_fog_dust_smoke
+            800 -> dn(R.drawable.gw_clear_day, R.drawable.gw_clear_night)
+            801 -> dn(R.drawable.gw_mostly_clear_day, R.drawable.gw_mostly_clear_night)
+            802 -> dn(R.drawable.gw_partly_cloudy_day, R.drawable.gw_partly_cloudy_night)
+            803 -> dn(R.drawable.gw_mostly_cloudy_day, R.drawable.gw_mostly_cloudy_night)
+            else -> R.drawable.gw_cloudy // 804 overcast
+        }
     }
 }

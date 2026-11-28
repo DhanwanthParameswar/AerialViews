@@ -21,6 +21,11 @@ class DateOverlay : AppCompatTextView {
         TextViewCompat.setTextAppearance(this, R.style.OverlayText)
     }
 
+    // [frame-patch] two-layer (edge + soft) text shadow
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        DualShadow.draw(this, canvas) { super.onDraw(it) }
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         refreshDateHandler = null

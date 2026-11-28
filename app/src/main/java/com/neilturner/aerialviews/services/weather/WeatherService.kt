@@ -37,7 +37,7 @@ class WeatherService(
 
     private val lookupDelay = 1.seconds
     private val errorDelay = 3.seconds // Slow down response when there is an error
-    private val updateDelay = 61.minutes // Delay between full weather data updates
+    private val updateDelay = 15.minutes // [frame-patch] was 61: refresh weather every 15 min
     private val rateLimitDelay = 1.minutes // Delay for rate limiting
     private val retryDelay = 30.seconds // Delay before retrying after an error
 
@@ -157,8 +157,14 @@ class WeatherService(
                         }
                     if (result.weather != null) GlobalBus.post(result.weather)
                     if (result.forecast != null) GlobalBus.post(result.forecast)
-                    Timber.i("Next weather update in ${updateDelay.inWholeMinutes} minutes")
-                    delay(updateDelay)
+                    // [frame-patch] A failed fetch (e.g. Wi-Fi still waking) used to wait the full
+                    // 61 minutes; retry after a minute instead.
+                    val failed =
+                        config != null &&
+                            ((fetchCurrentWeather && result.weather == null) || (fetchForecast && result.forecast == null))
+                    val nextDelay = if (failed) rateLimitDelay else updateDelay
+                    Timber.i("Next weather update in ${nextDelay.inWholeMinutes} minutes")
+                    delay(nextDelay)
                 }
             }
     }

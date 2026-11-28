@@ -16,6 +16,11 @@ class ClockOverlay : TextClock {
         TextViewCompat.setTextAppearance(this, R.style.OverlayText)
     }
 
+    // [frame-patch] two-layer (edge + soft) text shadow
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        DualShadow.draw(this, canvas) { super.onDraw(it) }
+    }
+
     fun updateFormat(format: ClockType?) {
         when (format) {
             ClockType.HOUR_24 -> {
@@ -24,8 +29,9 @@ class ClockOverlay : TextClock {
             }
 
             ClockType.HOUR_12 -> {
-                this.format12Hour = "h:mm a"
-                this.format24Hour = "h:mm a"
+                // [frame-patch] 12-hour clock without AM/PM, like Google's ambient displays
+                this.format12Hour = "h:mm"
+                this.format24Hour = "h:mm"
             }
 
             else -> {

@@ -20,6 +20,8 @@ object GradientHelper {
 
         var i = min
         while (i <= max) {
+            // [frame-patch] full strength here; ScreenController's adaptive scrim scales it to
+            // 30-55% via drawable alpha (dark scenes lighter, bright scenes stronger)
             val alpha = (1 - equation(i)).toFloat()
             val color = Color.argb((alpha * 255).toInt(), 0, 0, 0) // Black with calculated alpha
             colors.add(color)

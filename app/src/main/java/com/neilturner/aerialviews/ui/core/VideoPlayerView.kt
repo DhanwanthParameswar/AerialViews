@@ -578,7 +578,8 @@ class VideoPlayerView
                 PlaybackTiming.finishDelayMs(
                     mediaRemainingMs = duration - progress,
                     speed = speed,
-                    fadeOutMs = GeneralPrefs.mediaFadeOutDuration.toLong(),
+                    // [frame-patch] +3 s lead: the crossfade loads the next clip while this one still plays
+                    fadeOutMs = GeneralPrefs.mediaFadeOutDuration.toLong() + 3000L,
                 )
 
             Timber.i(

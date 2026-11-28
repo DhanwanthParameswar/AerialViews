@@ -10,6 +10,8 @@
         android:id="@+id/video_player"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        app:surface_type="texture_view"
         app:use_controller="false" />
+    <!-- [frame-patch] texture_view (not surface_view) so two players can be alpha-crossfaded -->
 
 </FrameLayout>

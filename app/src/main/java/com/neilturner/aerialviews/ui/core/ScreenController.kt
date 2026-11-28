@@ -48,6 +48,8 @@ import com.neilturner.aerialviews.ui.helpers.OverlayOpacityHelper
 import com.neilturner.aerialviews.ui.helpers.PermissionHelper
 import com.neilturner.aerialviews.ui.helpers.RefreshRateHelper
 import com.neilturner.aerialviews.ui.helpers.WindowHelper
+import com.neilturner.aerialviews.ui.overlays.ClockOverlay
+import com.neilturner.aerialviews.ui.overlays.DateOverlay
 import com.neilturner.aerialviews.ui.overlays.MessageOverlay
 import com.neilturner.aerialviews.ui.overlays.MetadataOverlay
 import com.neilturner.aerialviews.ui.overlays.NowPlayingOverlay
@@ -122,9 +124,18 @@ class ScreenController(
     private var userMutedVideo = !GeneralPrefs.playsVideoAudio
     private val cacheRepository = PlaylistCacheRepository(context)
     private lateinit var videoViewBinding: VideoViewBinding
+
+    // [frame-patch] Two-player crossfade: the standby view loads the next clip while the current one
+    // plays, then the two dissolve. videoViewBinding/videoPlayer always mean the *current* player.
+    private lateinit var standbyVideoBinding: VideoViewBinding
+    private var crossfading = false
+    private var crossfadeOutgoing: VideoViewBinding? = null
+    private var crossfadeIncomingOnTop = false
+    private var captionOutUntil = 0L
     private val imageViewBinding: ImageViewBinding
     private val overlayViewBinding: OverlayViewBinding
     private val loadingView: View
+    private val transitionView: android.widget.ImageView // [frame-patch] transition layer below overlays
     private val overlayView: View
     private var loadingText: TextView
     private var loadingSpinner: View
@@ -164,6 +175,7 @@ class ScreenController(
         loadingText = binding.loadingView.loadingText
         loadingSpinner = binding.loadingView.loadingSpinner
         loadingContainer = binding.loadingView.loadingContainer
+        transitionView = binding.transitionView // [frame-patch]
 
         overlayViewBinding = binding.overlayView
         overlayView = overlayViewBinding.root
@@ -188,6 +200,16 @@ class ScreenController(
             }
 
         installVideoView(videoRoot)
+
+        // [frame-patch] standby video view for crossfades, stacked directly above the first
+        (videoRoot.parent as? ViewGroup)?.let { parent ->
+            val standbyRoot = LayoutInflater.from(context).inflate(R.layout.video_view, parent, false)
+            parent.addView(standbyRoot, parent.indexOfChild(videoRoot) + 1)
+            standbyVideoBinding = VideoViewBinding.bind(standbyRoot)
+            standbyRoot.setBackgroundColor(backgroundVideosColour)
+            standbyRoot.visibility = View.INVISIBLE
+            standbyVideoBinding.videoPlayer.setMuteState(forcedMuteVideo, userMutedVideo)
+        }
 
         imageViewBinding = binding.imageView
         imageViewBinding.root.setBackgroundColor(backgroundPhotos)
@@ -470,7 +492,8 @@ class ScreenController(
         isPaused = false
         pauseStartTime = 0
         currentMedia = media
-        overlayStateStore.resetForNextMedia()
+        // [frame-patch] mid-crossfade, don't blank the outgoing caption while it is still fading out
+        if (!crossfading) overlayStateStore.resetForNextMedia()
 
         if (media.uri.toString().contains("smb://")) {
             val pattern = Regex("(smb://)([^:]+):([^@]+)@([\\d.]+)/")
@@ -499,6 +522,8 @@ class ScreenController(
             topRightIds,
             alternate,
         )
+
+        pinWeatherBesideClock() // [frame-patch]
 
         if (shouldAlternateOverlays) {
             alternate = !alternate
@@ -546,6 +571,19 @@ class ScreenController(
 
     private fun fadeInNextItem() {
         if (blackOutMode) return
+
+        // [frame-patch] adaptive scrim: start on first item, then set it for the new scene while
+        // the curtain still hides the change
+        if (scrimJob == null) startAdaptiveScrim()
+        if (crossfading) {
+            scrimHandler.postDelayed(
+                { sampleScrim(snap = true) },
+                // +400 ms so the incoming clip's first frames have reached its TextureView
+                (captionOutUntil - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L) + 400L,
+            )
+        } else {
+            sampleScrim(snap = true)
+        }
 
         savePlaybackPosition()
 
@@ -659,6 +697,46 @@ class ScreenController(
             }
         }
 
+        // [frame-patch] Fade the caption (metadata) back in together with the new item,
+        // instead of popping in, so only it appears to transition with the media.
+        // Overlays in "corners to fade" just had their alpha set by the visibility mode above;
+        // persistent ones were not touched, so restore them to the normal visible alpha.
+        val fadeManaged = overlayHelper.getOverlaysToFade()
+        // During a crossfade, the new caption waits until the dissolve has finished.
+        val dissolving = crossfading || (transitionView.isVisible && transitionView.alpha > 0f)
+        val transitionMs = if (crossfading || transitionView.drawable != null) CROSSFADE_MS else mediaFadeIn
+        // A crossfade waits until the outgoing caption has faded out before dissolving.
+        val dissolveDelay =
+            if (crossfading) (captionOutUntil - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L) else startDelay
+        val captionDelay = if (dissolving) dissolveDelay + transitionMs else startDelay
+        if (crossfading) runCrossfadeDissolve(dissolveDelay)
+        overlayHelper.findOverlay<MetadataOverlay>().forEach { caption ->
+            val target = if (fadeManaged.contains(caption)) caption.alpha else overlayVisibleAlpha
+            if (target > 0f) {
+                caption.alpha = 0f
+                caption
+                    .animate()
+                    .alpha(target)
+                    .setStartDelay(captionDelay)
+                    .setDuration(mediaFadeIn)
+                    .start()
+            }
+        }
+
+        // [frame-patch] Dissolve the held outgoing frame into the new clip (or lift the black
+        // fallback curtain). Gentle ease so it starts and ends softly, like Apple TV's aerials.
+        transitionView
+            .animate()
+            .alpha(0f)
+            .setStartDelay(startDelay)
+            .setDuration(transitionMs)
+            .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+            .withEndAction {
+                transitionView.alpha = 0f
+                transitionView.visibility = View.INVISIBLE
+                transitionView.setImageDrawable(null)
+            }.start()
+
         // Fade out LoadingView
         // Video should be playing underneath
         loadingView
@@ -669,7 +747,7 @@ class ScreenController(
             .withEndAction {
                 loadingView.alpha = 0f
                 loadingView.visibility = View.INVISIBLE
-                canSkip = true
+                if (!crossfading) canSkip = true // [frame-patch] a crossfade re-enables skipping when it ends
             }.start()
     }
 
@@ -685,44 +763,478 @@ class ScreenController(
             videoPlayer.fadeOutAudio(mediaFadeOut)
         }
 
-        // Fade in LoadView (ie. black screen)
-        loadingView
-            .animate()
-            .alpha(1f)
-            .setDuration(mediaFadeOut)
-            .withStartAction {
-                loadingView.visibility = View.VISIBLE
-                loadingView.alpha = 0f
-            }.withEndAction {
-                // Hide content views after faded out
-                videoViewBinding.root.visibility = View.INVISIBLE
-                // Let setVideo() replace the source without forcing a Realtek codec teardown.
+        // [frame-patch] Fade out only the caption with the media; clock/date/weather stay.
+        overlayHelper.findOverlay<MetadataOverlay>().forEach { caption ->
+            caption
+                .animate()
+                .alpha(0f)
+                .setStartDelay(0)
+                .setDuration(mediaFadeOut)
+                .start()
+        }
 
-                imageViewBinding.root.visibility = View.INVISIBLE
-                imageViewBinding.imagePlayer.stop()
+        // [frame-patch] True crossfade for video: load the next clip in the standby player while this
+        // one keeps playing, then dissolve (see fadeInNextItem). The dissolve waits for the caption.
+        captionOutUntil = android.os.SystemClock.uptimeMillis() + mediaFadeOut
+        if (canCrossfade()) {
+            beginCrossfade()
+            return
+        }
 
-                // Reset pause state when transitioning between items
-                isPaused = false
-                pauseStartTime = 0
-
-                if (!blackOutMode) {
-                    val wasExplicitSkip = explicitSkip
-                    val loadPreviousItem = previousItem
-                    explicitSkip = false
-                    previousItem = false
-
-                    if (wasExplicitSkip) {
-                        loadNextItem(loadPreviousItem)
-                    } else if (loopUntilSkipped && currentMedia != null) {
-                        replayCurrentItem()
-                    } else {
-                        loadNextItem(false)
-                    }
+        // Fallback (photos): once the caption is out, hold a still of the outgoing
+        // clip's last frame over the video (an invisible swap), load the next clip underneath, then
+        // dissolve the still away in fadeInNextItem(). Falls back to the old black curtain.
+        scrimHandler.postDelayed({
+            captureOutgoingFrame { ok ->
+                if (ok) {
+                    transitionView.animate().cancel()
+                    transitionView.alpha = 1f
+                    transitionView.visibility = View.VISIBLE
+                    onTransitionCovered()
                 } else {
-                    explicitSkip = false
-                    previousItem = false
+                    transitionView.setImageDrawable(null)
+                    transitionView
+                        .animate()
+                        .alpha(1f)
+                        .setDuration(mediaFadeOut)
+                        .withStartAction {
+                            transitionView.visibility = View.VISIBLE
+                            transitionView.alpha = 0f
+                        }.withEndAction { onTransitionCovered() }
+                        .start()
                 }
-            }.start()
+            }
+        }, mediaFadeOut)
+    }
+
+    // [frame-patch] Reused bitmap for the outgoing frame (allocated once per surface size)
+    private var transitionBitmap: android.graphics.Bitmap? = null
+
+    /** [frame-patch] Copies the current video frame into [transitionView], matching the video's on-screen geometry. */
+    private fun captureOutgoingFrame(done: (Boolean) -> Unit) {
+        if (currentMedia?.type != AerialMediaType.VIDEO || !::videoPlayer.isInitialized) return done(false)
+        val surfaceView = videoPlayer.videoSurfaceView as? android.view.SurfaceView ?: return done(false)
+        val holder = surfaceView.holder
+        val frame = holder.surfaceFrame
+        if (!holder.surface.isValid || frame.width() <= 0 || frame.height() <= 0 || surfaceView.width == 0) return done(false)
+        val bmp =
+            transitionBitmap?.takeIf { it.width == frame.width() && it.height == frame.height() }
+                ?: android.graphics.Bitmap.createBitmap(frame.width(), frame.height(), android.graphics.Bitmap.Config.ARGB_8888).also {
+                    transitionBitmap = it
+                }
+        try {
+            android.view.PixelCopy.request(surfaceView, bmp, { result ->
+                if (result != android.view.PixelCopy.SUCCESS) return@request done(false)
+                // Map the bitmap onto the surface view's exact on-screen rect (it is usually larger
+                // than the screen because the video is scaled to fill with cropping).
+                val sv = IntArray(2).also { surfaceView.getLocationInWindow(it) }
+                val tv = IntArray(2).also { transitionView.getLocationInWindow(it) }
+                val m = android.graphics.Matrix()
+                m.setScale(surfaceView.width.toFloat() / bmp.width, surfaceView.height.toFloat() / bmp.height)
+                m.postTranslate((sv[0] - tv[0]).toFloat(), (sv[1] - tv[1]).toFloat())
+                transitionView.imageMatrix = m
+                transitionView.setImageBitmap(bmp)
+                done(true)
+            }, scrimHandler)
+        } catch (e: Exception) {
+            done(false)
+        }
+    }
+
+    private fun canCrossfade(): Boolean =
+        currentMedia?.type == AerialMediaType.VIDEO &&
+            !blackOutMode &&
+            ::standbyVideoBinding.isInitialized &&
+            this::playlist.isInitialized &&
+            playlist.size > 1
+
+    /** [frame-patch] Picks the next item and starts it in the standby player (the old clip keeps playing). */
+    private fun beginCrossfade() {
+        val wasExplicitSkip = explicitSkip
+        val loadPrevious = previousItem
+        explicitSkip = false
+        previousItem = false
+        val media =
+            when {
+                wasExplicitSkip -> if (loadPrevious) playlist.previousItem() else playlist.nextItem()
+                loopUntilSkipped && currentMedia != null -> currentMedia
+                else -> playlist.nextItem()
+            }
+        if (media == null) {
+            showLoadingError()
+            return
+        }
+        isPaused = false
+        pauseStartTime = 0
+
+        if (media.type != AerialMediaType.VIDEO) {
+            // Next item is a photo: use the black curtain, then load it.
+            transitionView.setImageDrawable(null)
+            transitionView
+                .animate()
+                .alpha(1f)
+                .setDuration(mediaFadeOut)
+                .withStartAction {
+                    transitionView.visibility = View.VISIBLE
+                    transitionView.alpha = 0f
+                }.withEndAction {
+                    videoViewBinding.root.visibility = View.INVISIBLE
+                    if (!blackOutMode) loadItem(media)
+                }.start()
+            return
+        }
+
+        val outgoing = videoViewBinding
+        val incoming = standbyVideoBinding
+        outgoing.videoPlayer.setOnPlayerListener(null) // its end/finish events no longer matter
+        standbyVideoBinding = outgoing
+        installVideoView(incoming.root, View.VISIBLE) // incoming becomes the current player
+
+        val parent = incoming.root.parent as? ViewGroup
+        crossfadeIncomingOnTop = parent != null && parent.indexOfChild(incoming.root) > parent.indexOfChild(outgoing.root)
+        incoming.root.animate().cancel()
+        outgoing.root.animate().cancel()
+        incoming.root.alpha = if (crossfadeIncomingOnTop) 0f else 1f // hidden until the dissolve
+        outgoing.root.alpha = 1f
+        outgoing.root.visibility = View.VISIBLE
+        crossfadeOutgoing = outgoing
+        crossfading = true
+        android.util.Log.i("FrameXfade", "begin: loading next clip, incomingOnTop=$crossfadeIncomingOnTop")
+
+        loadItem(media) // fadeInNextItem() runs the dissolve once the new clip is playing
+    }
+
+    /** [frame-patch] Dissolves outgoing → incoming while both play. */
+    private fun runCrossfadeDissolve(delay: Long) {
+        val outgoing = crossfadeOutgoing ?: return finishCrossfade()
+        val target = if (crossfadeIncomingOnTop) videoViewBinding.root else outgoing.root
+        val toAlpha = if (crossfadeIncomingOnTop) 1f else 0f
+        android.util.Log.i("FrameXfade", "dissolve in ${delay}ms (both playing)")
+        target
+            .animate()
+            .alpha(toAlpha)
+            .setStartDelay(delay)
+            .setDuration(CROSSFADE_MS)
+            .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+            .withEndAction { finishCrossfade() }
+            .start()
+    }
+
+    /** [frame-patch] Stops the outgoing player (frees its decoder) and resets the views. */
+    private fun finishCrossfade() {
+        crossfadeOutgoing?.let { outgoing ->
+            outgoing.root.animate().cancel()
+            outgoing.videoPlayer.stop()
+            outgoing.root.visibility = View.INVISIBLE
+            outgoing.root.alpha = 1f
+        }
+        videoViewBinding.root.alpha = 1f
+        if (crossfading) android.util.Log.i("FrameXfade", "done: outgoing player stopped")
+        crossfadeOutgoing = null
+        crossfading = false
+        canSkip = true
+    }
+
+    /** [frame-patch] Runs once the screen is covered (still frame or black): swap to the next item. */
+    private fun onTransitionCovered() {
+        // Hide content views after faded out
+        videoViewBinding.root.visibility = View.INVISIBLE
+        // Let setVideo() replace the source without forcing a Realtek codec teardown.
+
+        imageViewBinding.root.visibility = View.INVISIBLE
+        imageViewBinding.imagePlayer.stop()
+
+        // Reset pause state when transitioning between items
+        isPaused = false
+        pauseStartTime = 0
+
+        if (!blackOutMode) {
+            val wasExplicitSkip = explicitSkip
+            val loadPreviousItem = previousItem
+            explicitSkip = false
+            previousItem = false
+
+            if (wasExplicitSkip) {
+                loadNextItem(loadPreviousItem)
+            } else if (loopUntilSkipped && currentMedia != null) {
+                replayCurrentItem()
+            } else {
+                loadNextItem(false)
+            }
+        } else {
+            explicitSkip = false
+            previousItem = false
+        }
+    }
+
+    /**
+     * [frame-patch] Nest Hub style: when both a clock and current weather are shown, the weather
+     * leaves its corner stack and sits to the right of the clock, sharing the clock's baseline.
+     * Called after every overlay (re)assignment.
+     */
+    private fun pinWeatherBesideClock() {
+        val clock = overlayHelper.findOverlay<ClockOverlay>().firstOrNull() ?: return
+        val weather = overlayHelper.findOverlay<WeatherNowOverlay>().firstOrNull() ?: return
+        val flows =
+            listOf(
+                overlayViewBinding.flowBottomLeft,
+                overlayViewBinding.flowBottomRight,
+                overlayViewBinding.flowTopLeft,
+                overlayViewBinding.flowTopRight,
+            )
+        if (flows.none { it.referencedIds.contains(clock.id) }) return
+        flows.forEach { flow ->
+            if (flow.referencedIds.contains(weather.id)) {
+                flow.referencedIds = flow.referencedIds.filter { it != weather.id }.toIntArray()
+            }
+        }
+
+        val layout = overlayViewBinding.layout
+        val gap = (clock.textSize * 0.22f).toInt()
+        androidx.constraintlayout.widget.ConstraintSet().apply {
+            clone(layout)
+            clear(weather.id)
+            constrainWidth(weather.id, androidx.constraintlayout.widget.ConstraintSet.WRAP_CONTENT)
+            constrainHeight(weather.id, androidx.constraintlayout.widget.ConstraintSet.WRAP_CONTENT)
+            connect(
+                weather.id,
+                androidx.constraintlayout.widget.ConstraintSet.START,
+                clock.id,
+                androidx.constraintlayout.widget.ConstraintSet.END,
+                gap,
+            )
+            connect(
+                weather.id,
+                androidx.constraintlayout.widget.ConstraintSet.BOTTOM,
+                clock.id,
+                androidx.constraintlayout.widget.ConstraintSet.BOTTOM,
+                0,
+            )
+            applyTo(layout)
+        }
+
+        // Long captions wrap to (at most) two right-aligned lines, capped at ~45% of the screen
+        // width so they never reach the weather. Set here, outside any layout pass.
+        val captionMaxW = (resources.displayMetrics.widthPixels * 0.45f).toInt()
+        overlayHelper.findOverlay<MetadataOverlay>().forEach { caption ->
+            if (caption.maxWidth != captionMaxW) {
+                caption.maxWidth = captionMaxW
+                caption.maxLines = 2
+                caption.ellipsize = android.text.TextUtils.TruncateAt.END
+                caption.gravity = android.view.Gravity.END
+                // Split into roughly equal lines instead of a long line plus an orphan
+                caption.breakStrategy = android.text.Layout.BREAK_STRATEGY_BALANCED
+                caption.requestLayout()
+            }
+        }
+
+        // Re-align on every layout pass (weather text arrives later, clips change captions).
+        if (weather.getTag(R.id.layout) == null) {
+            weather.setTag(R.id.layout, true)
+            val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignToClockBaseline(clock, weather) }
+            weather.addOnLayoutChangeListener(listener)
+            clock.addOnLayoutChangeListener(listener)
+            overlayHelper.findOverlay<DateOverlay>().forEach { it.addOnLayoutChangeListener(listener) }
+            overlayHelper.findOverlay<MetadataOverlay>().forEach { it.addOnLayoutChangeListener(listener) }
+        }
+    }
+
+    /**
+     * [frame-patch] Optical alignment, like the Nest Hub: large clock digits carry empty space on
+     * their left, so the date is indented to where a typical digit's ink starts, plus a small nudge
+     * (~0.45% of screen width). Measured with a fixed reference digit, so the date never moves when
+     * the time changes.
+     */
+    private fun alignDateToClockInk(clock: ClockOverlay) {
+        val date = overlayHelper.findOverlay<DateOverlay>().firstOrNull() ?: return
+        val dateText = date.text?.toString().orEmpty()
+        if (dateText.isEmpty() || clock.width == 0 || date.width == 0) return
+        val r = android.graphics.Rect()
+        clock.paint.getTextBounds("0", 0, 1, r)
+        val clockInk = clock.left + clock.totalPaddingLeft + r.left.toFloat()
+        date.paint.getTextBounds("M", 0, 1, r) // fixed reference letter: same spot every weekday
+        val dateInk = date.left + date.totalPaddingLeft + r.left.toFloat()
+        val nudge = resources.displayMetrics.widthPixels * 0.0045f
+        val dx = clockInk + nudge - dateInk
+        if (date.translationX != dx) date.translationX = dx
+    }
+
+    /**
+     * [frame-patch] Put the temperature on the clock's baseline, and vertically centre any
+     * bottom caption on the temperature digits (like the Nest Hub's photo credit).
+     */
+    private fun alignToClockBaseline(
+        clock: ClockOverlay,
+        weather: WeatherNowOverlay,
+    ) {
+        alignDateToClockInk(clock)
+        val temp = (0 until weather.childCount).map { weather.getChildAt(it) }.filterIsInstance<TextView>().firstOrNull() ?: return
+        if (temp.baseline <= 0 || clock.baseline <= 0) return
+        val clockBaseline = clock.top + clock.baseline
+        val tempBaseline = weather.top + temp.top + temp.baseline // baseline includes top padding
+        val dy = (clockBaseline - tempBaseline).toFloat()
+        if (weather.translationY != dy) weather.translationY = dy
+
+        val capRatio = 0.72f // Google Sans cap height / font size
+        val tempCapCentre = clockBaseline - temp.textSize * capRatio / 2f
+        val bottomFlows = overlayViewBinding.flowBottomLeft.referencedIds + overlayViewBinding.flowBottomRight.referencedIds
+        overlayHelper.findOverlay<MetadataOverlay>().filter { bottomFlows.contains(it.id) && it.baseline > 0 }.forEach { caption ->
+            // Long captions wrap to (at most) two right-aligned lines that grow upward, so the
+            // LAST line is the one centred on the temperature.
+            val textLayout = caption.layout ?: return@forEach
+            val lastBaseline = caption.extendedPaddingTop + textLayout.getLineBaseline(textLayout.lineCount - 1)
+            val captionCapCentre = caption.top + lastBaseline - caption.textSize * capRatio / 2f
+            val cdy = tempCapCentre - captionCapCentre
+            if (caption.translationY != cdy) caption.translationY = cdy
+        }
+    }
+
+    // [frame-patch] Adaptive scrim: like Google's ambient screens, the bottom gradient gets a little
+    // stronger over bright scenes and lighter over dark ones. Built to be imperceptible:
+    //  - on clip changes the new scene is measured while the black curtain still covers it, and
+    //    the scrim is set instantly (no visible change);
+    //  - during a clip, samples are smoothed over several seconds, tiny differences are ignored,
+    //    and real changes ease over ~3 s.
+    private var scrimStrength = SCRIM_MIN + 0.15f
+    private var scrimSmoothed = scrimStrength
+    private var scrimAnimator: android.animation.ValueAnimator? = null
+    private var scrimJob: Job? = null
+    private val scrimBitmaps = List(2) { android.graphics.Bitmap.createBitmap(32, 8, android.graphics.Bitmap.Config.ARGB_8888) }
+    private val scrimHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun startAdaptiveScrim() {
+        applyScrim(scrimStrength)
+        scrimJob?.cancel()
+        scrimJob =
+            mainScope.launch {
+                while (true) {
+                    delay(SCRIM_SAMPLE_MS.milliseconds)
+                    sampleScrim(snap = false)
+                }
+            }
+    }
+
+    private fun sampleScrim(snap: Boolean) {
+        if (blackOutMode || !GeneralPrefs.showBottomGradient || gradientBottomView.background == null) return
+        // Mid-transition the video is dark/hidden; only the snap at clip start may sample then.
+        if (!snap && transitionView.isVisible) return
+        if (!snap && crossfading) return // two clips blended: wait for the dissolve to finish
+        if (!::videoPlayer.isInitialized) return
+        // Video renders into a TextureView (needed for crossfades): read a tiny copy of the frame.
+        (videoPlayer.videoSurfaceView as? android.view.TextureView)?.let { tv ->
+            if (!tv.isAvailable) return
+            val small = tv.getBitmap(64, 36) ?: return
+            val w = small.width
+            val h = small.height
+            val left = android.graphics.Bitmap.createBitmap(small, 0, (h * 0.70f).toInt(), (w * 0.38f).toInt(), (h * 0.26f).toInt())
+            val right =
+                android.graphics.Bitmap.createBitmap(
+                    small,
+                    (w * 0.52f).toInt(),
+                    (h * 0.74f).toInt(),
+                    (w * 0.48f).toInt(),
+                    (
+                        h *
+                            0.22f
+                    ).toInt(),
+                )
+            val l = maxOf(textBackgroundLuminance(left), textBackgroundLuminance(right))
+            left.recycle()
+            right.recycle()
+            small.recycle()
+            onScrimSample(l, snap)
+            return
+        }
+        val surfaceView = videoPlayer.videoSurfaceView as? android.view.SurfaceView ?: return
+        val holder = surfaceView.holder
+        val frame = holder.surfaceFrame
+        if (!holder.surface.isValid || frame.width() <= 0 || frame.height() <= 0) return
+        val w = frame.width()
+        val h = frame.height()
+        // Areas behind the bottom-left (date/clock/weather) and bottom-right (caption) text.
+        val regions =
+            listOf(
+                android.graphics.Rect(0, (h * 0.70f).toInt(), (w * 0.38f).toInt(), (h * 0.96f).toInt()),
+                android.graphics.Rect((w * 0.52f).toInt(), (h * 0.74f).toInt(), w, (h * 0.96f).toInt()),
+            )
+        val results = FloatArray(regions.size) { -1f }
+        var remaining = regions.size
+        regions.forEachIndexed { i, rect ->
+            try {
+                android.view.PixelCopy.request(surfaceView, rect, scrimBitmaps[i], { result ->
+                    if (result == android.view.PixelCopy.SUCCESS) results[i] = textBackgroundLuminance(scrimBitmaps[i])
+                    remaining--
+                    if (remaining == 0) {
+                        val l = results.maxOrNull() ?: -1f
+                        if (l >= 0f) onScrimSample(l, snap)
+                    }
+                }, scrimHandler)
+            } catch (e: Exception) {
+                remaining--
+            }
+        }
+    }
+
+    /** Perceived brightness behind text: average blended with the bright highlights (90th pct). */
+    private fun textBackgroundLuminance(bmp: android.graphics.Bitmap): Float {
+        val px = IntArray(bmp.width * bmp.height)
+        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        val lum =
+            FloatArray(px.size) { i ->
+                val c = px[i]
+                (0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c)) / 255f
+            }
+        val mean = lum.average().toFloat()
+        lum.sort()
+        val p90 = lum[(lum.size * 0.9f).toInt().coerceAtMost(lum.size - 1)]
+        return 0.5f * mean + 0.5f * p90
+    }
+
+    private fun onScrimSample(
+        luminance: Float,
+        snap: Boolean,
+    ) {
+        // Dark scenes keep a light scrim; it builds smoothly between ~30% and ~70% brightness.
+        val t = ((luminance - 0.30f) / 0.40f).coerceIn(0f, 1f)
+        val eased = t * t * (3 - 2 * t)
+        val target = SCRIM_MIN + (SCRIM_MAX - SCRIM_MIN) * eased
+        if (snap) {
+            // New clip: ease to its scrim level across the dissolve, so the change is hidden in it.
+            android.util.Log.i("FrameScrim", "clip lum=%.2f strength=%.2f".format(luminance, target))
+            scrimAnimator?.cancel()
+            scrimSmoothed = target
+            scrimAnimator =
+                android.animation.ValueAnimator.ofFloat(scrimStrength, target).apply {
+                    duration = CROSSFADE_MS
+                    interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                    addUpdateListener {
+                        scrimStrength = it.animatedValue as Float
+                        applyScrim(scrimStrength)
+                    }
+                    start()
+                }
+            return
+        }
+        scrimSmoothed += (target - scrimSmoothed) * 0.35f // smooth over several samples
+        if (kotlin.math.abs(scrimSmoothed - scrimStrength) < SCRIM_DEADBAND) return
+        // Let an ease finish before starting another: one smooth glide, never a stop-start motion.
+        if (scrimAnimator?.isRunning == true) return
+        android.util.Log.i("FrameScrim", "ease lum=%.2f %.2f -> %.2f".format(luminance, scrimStrength, scrimSmoothed))
+        scrimAnimator?.cancel()
+        scrimAnimator =
+            android.animation.ValueAnimator.ofFloat(scrimStrength, scrimSmoothed).apply {
+                duration = SCRIM_EASE_MS
+                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                addUpdateListener {
+                    scrimStrength = it.animatedValue as Float
+                    applyScrim(scrimStrength)
+                }
+                start()
+            }
+    }
+
+    private fun applyScrim(strength: Float) {
+        gradientBottomView.background?.alpha = (strength * 255).toInt().coerceIn(0, 255)
     }
 
     private fun replayCurrentItem() {
@@ -897,6 +1409,8 @@ class ScreenController(
     fun stop() {
         if (isStopped) return
         isStopped = true
+        scrimJob?.cancel() // [frame-patch]
+        scrimAnimator?.cancel()
 
         if (GeneralPrefs.playlistCache) {
             // ExoPlayer must be accessed on the main thread
@@ -910,6 +1424,7 @@ class ScreenController(
         // Release before detaching: View.removeCallbacks() does nothing once mAttachInfo is null,
         // which would leave pending delayed messages holding the view and the Activity alive.
         videoPlayer.release()
+        if (::standbyVideoBinding.isInitialized) standbyVideoBinding.videoPlayer.release() // [frame-patch]
         // Remove video view from parent to break context reference chain
         val videoParent = videoViewBinding.root.parent as? ViewGroup
         videoParent?.removeView(videoViewBinding.root)
@@ -953,6 +1468,7 @@ class ScreenController(
      * blackout ineffective when the first item was still loading.
      */
     private fun enterBlackOutMode(source: BlackOutSource) {
+        if (crossfading) finishCrossfade() // [frame-patch]
         blackOutMode = true
         blackOutSource = source
         sleepTimerJob?.cancel()
@@ -1159,11 +1675,24 @@ class ScreenController(
     private fun handleError() {
         if (blackOutMode) return
 
+        // [frame-patch] The incoming clip failed mid-crossfade: the outgoing clip stays visible while
+        // the next one is tried in the (recreated) incoming player.
+        if (crossfading) {
+            recreateVideoPlayer()
+            videoViewBinding.root.alpha = if (crossfadeIncomingOnTop) 0f else 1f
+            mainScope.launch {
+                delay(ERROR_DELAY.milliseconds)
+                if (crossfading && !blackOutMode) loadNextItem()
+            }
+            return
+        }
+
         recreateVideoPlayer()
 
         mainScope.launch {
             delay(ERROR_DELAY.milliseconds)
-            if (loadingView.isVisible) {
+            // [frame-patch] also treat the transition curtain as "between items"
+            if (loadingView.isVisible || transitionView.isVisible) {
                 loadNextItem()
             } else {
                 explicitSkip = true
@@ -1239,6 +1768,12 @@ class ScreenController(
     override fun onImageError() = handleError()
 
     private fun updateMetadataOverlayData(media: AerialMedia) {
+        // [frame-patch] mid-crossfade, swap caption text only once the old caption has faded out
+        val captionWait = if (crossfading) captionOutUntil - android.os.SystemClock.uptimeMillis() else 0L
+        if (captionWait > 0) {
+            scrimHandler.postDelayed({ if (currentMedia === media) updateMetadataOverlayData(media) }, captionWait)
+            return
+        }
         val metadataSlots =
             listOf(
                 OverlayType.METADATA1,
@@ -1379,6 +1914,14 @@ class ScreenController(
     }
 
     companion object {
+        // [frame-patch] adaptive scrim tuning (fraction of the full gradient)
+        private const val SCRIM_MIN = 0.30f
+        private const val SCRIM_MAX = 0.55f
+        private const val SCRIM_DEADBAND = 0.03f
+        private const val SCRIM_SAMPLE_MS = 1500L
+        private const val SCRIM_EASE_MS = 3000L
+        private const val CROSSFADE_MS = 1600L // [frame-patch] Apple-style dissolve between clips
+
         const val LOADING_FADE_OUT: Long = 300 // Fade out loading text
         const val LOADING_DELAY: Long = 400 // Delay before fading out loading view
         const val ERROR_DELAY: Long = 1000 // Delay before loading next item, after error

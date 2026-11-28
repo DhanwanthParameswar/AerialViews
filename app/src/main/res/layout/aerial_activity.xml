@@ -12,6 +12,22 @@
         android:id="@+id/image_view"
         layout="@layout/image_view" />
 
+    <!-- [frame-patch] Transition layer: holds a still of the outgoing clip's last frame, which dissolves
+         into the next clip (Apple-style crossfade). Falls back to a black curtain if the still can't be taken.
+         Previously: black curtain used only for transitions between items.
+         It sits BELOW the overlays so the clock, date and weather stay visible
+         while media cross-fades through black. loading_view (above) is still
+         used for the startup loading screen and blackout mode. -->
+    <ImageView
+        android:id="@+id/transition_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:alpha="0"
+        android:background="@android:color/black"
+        android:importantForAccessibility="no"
+        android:scaleType="matrix"
+        android:visibility="invisible" />
+
     <include
         android:id="@+id/overlay_view"
         layout="@layout/overlay_view" />

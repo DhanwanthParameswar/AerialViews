@@ -46,14 +46,18 @@ class SvgImageView
             val drawable = ContextCompat.getDrawable(context, resId)
             if (drawable != null) {
                 originalDrawable = drawable.mutate()
-                DrawableCompat.setTint(originalDrawable!!, tintColour)
+                // [frame-patch] Full-colour bitmap icons (Google Weather set) keep their colours
+                if (originalDrawable !is android.graphics.drawable.BitmapDrawable) {
+                    DrawableCompat.setTint(originalDrawable!!, tintColour)
+                }
                 setImageDrawable(originalDrawable)
             }
         }
 
         fun setTintColour(colour: Int) {
             tintColour = colour
-            originalDrawable?.let { DrawableCompat.setTint(it, colour) }
+            // [frame-patch] don't tint full-colour bitmap icons
+            originalDrawable?.takeIf { it !is android.graphics.drawable.BitmapDrawable }?.let { DrawableCompat.setTint(it, colour) }
         }
 
         override fun onDraw(canvas: android.graphics.Canvas) {
@@ -82,19 +86,28 @@ class SvgImageView
                 val originalAlpha = drawable.alpha
 
                 // Draw shadow first
-                withTranslation(adjustedDx, adjustedDy) {
-                    // For the shadow, we'll use the shadowColor with proper alpha
-                    DrawableCompat.setTint(drawable, shadowColor)
+                // [frame-patch] Google's full-colour icons have their own shading; skip the hard
+                // offset silhouette shadow for them (it read as a dark outline).
+                if (drawable !is android.graphics.drawable.BitmapDrawable) {
+                    withTranslation(adjustedDx, adjustedDy) {
+                        // For the shadow, we'll use the shadowColor with proper alpha
+                        DrawableCompat.setTint(drawable, shadowColor)
 
-                    // Set alpha for shadow (make it slightly transparent)
-                    drawable.alpha = Color.alpha(shadowColor)
+                        // Set alpha for shadow (make it slightly transparent)
+                        drawable.alpha = Color.alpha(shadowColor)
 
-                    // Draw the shadow
-                    drawable.draw(this)
+                        // Draw the shadow
+                        drawable.draw(this)
+                    }
                 }
 
                 // Reset for the actual image
-                DrawableCompat.setTint(drawable, tintColour)
+                // [frame-patch] full-colour bitmap icons are drawn untinted (shadow above stays)
+                if (drawable is android.graphics.drawable.BitmapDrawable) {
+                    DrawableCompat.setTintList(drawable, null)
+                } else {
+                    DrawableCompat.setTint(drawable, tintColour)
+                }
                 drawable.alpha = originalAlpha
 
                 // Draw the tinted image

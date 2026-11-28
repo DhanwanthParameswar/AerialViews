@@ -36,7 +36,11 @@ class WeatherNowOverlay
         private val fadeAnimationDuration = 300L
         private val visibleAlpha = OverlayOpacityHelper.visibleAlpha(context)
         private val itemMargin = 16 // dp between text items
-        private val iconScale = 1.3f // multiplier relative to text height
+
+        // [frame-patch] Google Weather icons fill their box edge to edge (the stock icons had
+        // built-in padding), so use a smaller box and an explicit gap after the icon.
+        private val iconScale = 0.895f // ~0.82 at text size 48; scaled so the icon kept its size when the temp went to 44
+        private val iconGapEm = 0.13f // gap between icon and following text, in font sizes (same px as at size 48)
 
         // Extra top padding to give room for superscript-like characters such
         // as the degree symbol (°) when includeFontPadding is false.
@@ -58,6 +62,9 @@ class WeatherNowOverlay
 
         init {
             orientation = HORIZONTAL
+            // [frame-patch] let the temperature's text shadow extend past this row's bounds
+            clipChildren = false
+            clipToPadding = false
             // Start visible by default. ScreenController owns auto-hide and will
             // fade this view when that feature is enabled.
             // Alpha is assigned by OverlayHelper for every slot, so it is not set here.
@@ -179,7 +186,12 @@ class WeatherNowOverlay
                 when (item) {
                     is OverlayItem.TextItem -> {
                         val textView =
-                            TextView(context).apply {
+                            // [frame-patch] two-layer (edge + soft) text shadow
+                            object : TextView(context) {
+                                override fun onDraw(canvas: android.graphics.Canvas) {
+                                    DualShadow.draw(this, canvas) { super.onDraw(it) }
+                                }
+                            }.apply {
                                 text = item.text
                                 includeFontPadding = false
                             }
@@ -196,6 +208,11 @@ class WeatherNowOverlay
 
                         if (isNotEmpty() && !previousItemIsImage) {
                             params.leftMargin = itemMargin
+                        }
+                        // [frame-patch] breathing room between icon and temperature
+                        if (previousItemIsImage) {
+                            params.leftMargin =
+                                (TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, resources.displayMetrics) * iconGapEm).toInt()
                         }
 
                         textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
@@ -220,7 +237,7 @@ class WeatherNowOverlay
                             }
 
                         val params = LayoutParams(iconSize, iconSize)
-                        params.gravity = android.view.Gravity.BOTTOM
+                        params.gravity = android.view.Gravity.CENTER_VERTICAL // [frame-patch] was BOTTOM
 
                         imageView.layoutParams = params
                         imageView.scaleType = ImageView.ScaleType.FIT_CENTER
