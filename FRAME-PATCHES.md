@@ -4,6 +4,8 @@ This is upstream [Aerial Views](https://github.com/theothernt/AerialViews) with 
 changes for the Tabwee wall/table frame. All changes live on the `frame-patches` branch,
 on top of an upstream release tag, and every edited spot is marked with `[frame-patch]`.
 
+Fork: https://github.com/DhanwanthParameswar/AerialViews (branch `frame-patches`, the default). Push with `git push fork frame-patches`.
+
 ## What's changed
 
 | Patch | Files | Why |
